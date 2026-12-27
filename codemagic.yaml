@@ -25,6 +25,20 @@ workflows:
             git clone --depth 1 -b official https://github.com/mjq-3/unixnu-fuxi-main.git device && break || sleep 5
           done
           git -C device submodule update --init --recursive
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('device/drivers/AppleAuthStore/sapd/scripts/build-sapd.py')
+          s = p.read_text()
+          old = "        if 'HOST_AARCH64' not in cfg_text:\n            cfg_h.write_text(cfg_text + '\\n#define HOST_AARCH64 1\\n', encoding='utf-8')\n"
+          new = "        if 'HOST_AARCH64' not in cfg_text:\n            cfg_text += '\\n#define HOST_AARCH64 1\\n'\n        if 'CONFIG_INT128' not in cfg_text:\n            cfg_text += '\\n#define CONFIG_INT128 1\\n'\n        cfg_h.write_text(cfg_text, encoding='utf-8')\n"
+          if 'CONFIG_INT128' in s:
+              print('build-sapd already patched')
+          elif old in s:
+              p.write_text(s.replace(old, new, 1))
+              print('PATCHED build-sapd.py: force CONFIG_INT128 in config-host.h')
+          else:
+              print('WARNING: build-sapd.py anchor not found; skip')
+          PY
           for i in 1 2 3; do
             git clone --depth 1 https://github.com/UniXNU/UniXNU.git UniXNU && break || sleep 5
           done
