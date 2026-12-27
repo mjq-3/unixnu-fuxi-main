@@ -87,10 +87,21 @@ def os_mount(image, work):
     attached = None
     for attempt in range(1, 6):
         try:
-            attached = plistlib.loads(subprocess.check_output([
+            _proc = subprocess.run([
                 'hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-noautofsck',
                 '-mountpoint', str(mount), '-plist', str(image),
-            ], stderr=subprocess.STDOUT))
+            ], capture_output=True)
+            if _proc.returncode != 0:
+                raise subprocess.CalledProcessError(_proc.returncode, _proc.args, output=_proc.stdout + _proc.stderr)
+            _out = _proc.stdout
+            try:
+                attached = plistlib.loads(_out)
+            except Exception:
+                _s = _out.find(b'<?xml')
+                _e = _out.rfind(b'</plist>')
+                if _s < 0 or _e < 0:
+                    raise
+                attached = plistlib.loads(_out[_s:_e + len(b'</plist>')])
             break
         except subprocess.CalledProcessError as exc:
             last_exc = exc

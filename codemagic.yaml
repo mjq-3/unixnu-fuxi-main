@@ -1,0 +1,117 @@
+workflows:
+  fuxi-ios-kernel:
+    name: fuxi iOS 27.0.1 kernel + root image
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      xcode: 27.0
+      vars:
+        OS_PROFILE: ios-27.0.1-24A446-v57ap
+    scripts:
+      - name: build kernel payload and sparse userdata root image
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+
+          WS="$HOME/fuxi-ws"
+          rm -rf "$WS"
+          mkdir -p "$WS"
+          cd "$WS"
+
+          echo "==> cloning sources"
+          for i in 1 2 3; do
+            git clone --depth 1 -b official https://github.com/mjq-3/unixnu-fuxi-main.git device && break || sleep 5
+          done
+          git -C device submodule update --init --recursive
+          for i in 1 2 3; do
+            git clone --depth 1 https://github.com/UniXNU/UniXNU.git UniXNU && break || sleep 5
+          done
+          git -C UniXNU submodule update --init --recursive
+          git clone --depth 1 https://github.com/UniXNU/NativeMetal.git NativeMetal
+          git clone https://github.com/UniXNU/uefi-fuxi.git uefi-fuxi
+          git -C uefi-fuxi checkout -f 979056a2c273549ba3bb467cf479e942b99b6055
+
+          echo "==> installing tools"
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef zstd openssl@3 glslang erofs-utils
+          mkdir -p "$HOME/cmbin"
+          curl -fsSL -o /tmp/ipsw.tar.gz "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_arm64.tar.gz"
+          tar -xzf /tmp/ipsw.tar.gz -C "$HOME/cmbin"
+          chmod +x "$HOME/cmbin/ipsw" || true
+          export PATH="$HOME/cmbin:$PATH"
+          PY3="$(command -v python3)"
+          for v in python3.16 python3.15 python3.13; do ln -sf "$PY3" "$HOME/cmbin/$v"; done
+          ipsw --version || true
+
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal --component rust-src
+
+          export PATH="$HOME/.cargo/bin:$PATH"
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          export PATH="$BISON_PREFIX/bin:$PATH"
+          TOOLCHAIN_DIR="$WS/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          export CLANG_BIN="$TOOLCHAIN_DIR/"
+          export NATIVE_METAL_DIR="$WS/NativeMetal"
+          export UNIXNU_NATIVEMETAL_DIR="$WS/NativeMetal"
+
+          echo "==> selecting Xcode"
+          XCODE_DEV="/Applications/Xcode-27.0.app/Contents/Developer"
+          [ -d "$XCODE_DEV" ] || XCODE_DEV="$(ls -d /Applications/Xcode-27*.app/Contents/Developer 2>/dev/null | sort -V | head -n 1 || true)"
+          [ -n "$XCODE_DEV" ] && [ -d "$XCODE_DEV" ] || XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+          export DEVELOPER_DIR="$XCODE_DEV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+          echo "==> patching prelink policy (AppleARMWatchdogTimer stub allowance)"
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path('device/scripts/policies/ios-27.0.1-24A446-v57ap/prelink-regression.json')
+          if p.is_file():
+              d = json.loads(p.read_text())
+              w = d.setdefault('stubbed', {}).setdefault('com.apple.driver.AppleARMWatchdogTimer', {})
+              if '0xfffffe000b424b8c' not in w:
+                  w['0xfffffe000b424b8c'] = 1
+                  p.write_text(json.dumps(d, indent=2) + '\n')
+              print('prelink policy ok')
+          else:
+              print('prelink policy missing, skipped')
+          PY
+
+          export OS_PROFILE="ios-27.0.1-24A446-v57ap"
+          export UNIXNU_UNIQUE_CHIP_ID="00000001"
+          export UNIXNU_DATA_GIB=""
+          export UNIXNU_IOS_AIR_CACHE="0"
+          export INIT_DATA="true"
+          export RAM_TARGET="12gb"
+          export WORK_DIR="UniXNU/out/fuxi/$OS_PROFILE/fuxi"
+
+          echo "==> packaging"
+          cd "$WS/device"
+          args=(--os "$OS_PROFILE" --page-size 16k --ram "$RAM_TARGET" --unixnu ../UniXNU --uefi ../uefi-fuxi --init-data)
+          scripts/package.sh "${args[@]}"
+
+          echo "==> building sparse userdata root image"
+          python3 ../UniXNU/unixnu build userdata -D "$(pwd)" --os "$OS_PROFILE"
+          ROOT_RAW="../$WORK_DIR/userdata/userdata-root.img"
+          [ -f "$ROOT_RAW" ] || ROOT_RAW=$(find "../$WORK_DIR/userdata" -maxdepth 2 -name '*.img' | head -n 1)
+          [ -n "$ROOT_RAW" ] && [ -f "$ROOT_RAW" ]
+          python3 scripts/make-sparse-root-image.py "$ROOT_RAW" "../$WORK_DIR/userdata/userdata-root-sparse.img"
+
+          echo "==> outputs"
+          ls -la "../$WORK_DIR/boot" "../$WORK_DIR/userdata" || true
+    artifacts:
+      - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/boot/boot*.img
+      - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/payload.img
+      - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/kernel/kernel.macho
+      - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/package.manifest.json
+      - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/runtime/data.dbr
+      - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/runtime/gpuaddon.json
+      - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/userdata/userdata-root-sparse.img
