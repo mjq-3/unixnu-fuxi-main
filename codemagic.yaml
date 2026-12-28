@@ -40,6 +40,7 @@ workflows:
               print('PATCHED build-sapd.py: CMAKE_OSX_SYSROOT')
           p.write_text(s)
           PY
+          python3 device/ci-patch-shengu-vermeer.py
           for i in 1 2 3; do
             git clone --depth 1 https://github.com/UniXNU/UniXNU.git UniXNU && break || sleep 5
           done
