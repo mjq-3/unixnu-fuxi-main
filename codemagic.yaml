@@ -8,7 +8,7 @@ workflows:
       vars:
         OS_PROFILE: ios-27.0.1-24A446-v57ap
     scripts:
-      - name: build kernel payload and sparse userdata root image
+      - name: build kernel payload (boot.img + payload.img + kernel.macho, no root image)
         script: |
           #!/usr/bin/env bash
           set -euo pipefail
@@ -114,15 +114,8 @@ workflows:
           args=(--os "$OS_PROFILE" --page-size 16k --ram "$RAM_TARGET" --unixnu ../UniXNU --uefi ../uefi-fuxi --init-data)
           scripts/package.sh "${args[@]}"
 
-          echo "==> building sparse userdata root image"
-          python3 ../UniXNU/unixnu build userdata -D "$(pwd)" --os "$OS_PROFILE"
-          ROOT_RAW="../$WORK_DIR/userdata/userdata-root.img"
-          [ -f "$ROOT_RAW" ] || ROOT_RAW=$(find "../$WORK_DIR/userdata" -maxdepth 2 -name '*.img' | head -n 1)
-          [ -n "$ROOT_RAW" ] && [ -f "$ROOT_RAW" ]
-          python3 scripts/make-sparse-root-image.py "$ROOT_RAW" "../$WORK_DIR/userdata/userdata-root-sparse.img"
-
           echo "==> outputs"
-          ls -la "../$WORK_DIR/boot" "../$WORK_DIR/userdata" || true
+          ls -la "../$WORK_DIR/boot" || true
     artifacts:
       - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/boot/boot*.img
       - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/payload/payload.img
@@ -130,4 +123,3 @@ workflows:
       - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/package.manifest.json
       - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/runtime/data.dbr
       - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/runtime/gpuaddon.json
-      - $HOME/fuxi-ws/UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/userdata/userdata-root-sparse.img
