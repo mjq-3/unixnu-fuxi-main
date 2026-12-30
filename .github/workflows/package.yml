@@ -116,6 +116,9 @@ jobs:
           submodules: false
           clean: false
 
+      - name: apply ShengUfs vermeer-root-partition patch
+        run: python3 device/ci-patch-shengu-vermeer.py
+
       - name: select Xcode
         run: |
           XCODE_DEV=""

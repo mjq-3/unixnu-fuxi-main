@@ -196,6 +196,7 @@ kernel_args = [
   "use_contiguous_hint=0",
   "native-source-storage=1",
   "native-ufs-root=1",
+  "vermeer-root-partition=unixnu",
   "data-persist=2",
   "-apfs_shared_datavolume",
   "smp=1",
