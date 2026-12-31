@@ -23,6 +23,9 @@
       "0xfffffe000b132a60": 1,
       "0xfffffe000b132acc": 1,
       "0xfffffe000b132aec": 1
+    },
+    "com.apple.iokit.IOPCIFamily": {
+      "0xfffffe000abde870": 1
     }
   }
 }
