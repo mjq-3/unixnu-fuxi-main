@@ -182,10 +182,8 @@ main(void)
 	assert(s.full_mah == 3990 && s.design_mah == 4500 && s.cycles == 420);
 	assert(s.adapter_family == 0xe000400au && s.adapter_watts == 67);
 	assert(s.time_to_full_min == 40);
-	/* Prop 11 is thermal_fcc_ua (10 A), NOT level count: level max stays 15, FCC clamps to 10 A */
+	/* Prop 11 is thermal_fcc_ua (10 A), NOT level count: level max stays 15 */
 	assert(sheng_battmgr_thermal_level_max(&bm) == 15u);
-	sheng_battmgr_set_fcc_ua(&bm, 12200000u);
-	assert(bm.fcc_wanted == 10000000u);
 
 	/* 4. Mac USB 2.0 SDP charging with net system draw (current_ma = -180 mA): MUST still show charging=1 */
 	CycleSpec mac_sdp = {

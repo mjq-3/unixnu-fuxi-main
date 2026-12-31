@@ -1,0 +1,32 @@
+Cache maintenance of large buffers by address on every CPU.
+
+dcache_incoherent_io_flush64(), dcache_incoherent_io_store64() and flush_dcache_syscall() (osfmk/arm/caches.c) switch to
+FlushPoC_Dcache()/CleanPoC_Dcache() when a request is at least c_bulksize_op long. Those loop over sets and ways of the
+CPU they run on; the other CPUs are left to cpu_cache_dispatch, which no code here sets, so lines in their private caches
+stay. do_cacheid() takes c_bulksize_op from the outermost level of CLIDR_EL1 (the L3 of SM8550), so buffers of that size,
+such as 12 megapixel photos and 4K frames, were affected. With 0 (cpuid.h: "0 if disabled") every request goes by address,
+which the inner shareable domain sees.
+
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+index 6d0a402..f841be5 100644
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -517,7 +517,8 @@ do_cacheid(void)
+ 		cpuid_cache_info_p->c_assoc = l2_assoc;
+ 		cpuid_cache_info_p->c_l2size = (uint32_t)((uint64_t)l2_numsets * l2_linesz * l2_assoc);
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+-		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
++		/* The bulk path cleans the calling CPU by set and way and leaves the rest to cpu_cache_dispatch, which nothing sets here. */
++		cpuid_cache_info_p->c_bulksize_op = 0;
+ 
+ 		/* capri has a 2MB L2 cache unlike every other SoC up to this
+ 		 * point with a 1MB L2 cache, so to get the same performance
+@@ -539,7 +540,7 @@ do_cacheid(void)
+ 		cpuid_cache_info_p->c_l2size = 0;
+ 
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+-		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_dsize;
++		cpuid_cache_info_p->c_bulksize_op = 0;
+ 	}
+ 
+ 	if (cpuid_cache_info_p->c_unified == 0) {

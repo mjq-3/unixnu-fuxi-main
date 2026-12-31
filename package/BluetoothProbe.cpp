@@ -578,6 +578,22 @@ extern "C" void sheng_bt_sleep_resume(void) {
     __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
     if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
 }
+// The RX pin's wake interrupt shares the TLMM summary line with the touch controller. While the boot core waits in platform sleep it
+// is off, and what the controller sent meanwhile stays latched in the pin's status: with the enable back, rxIrq takes it at once.
+// Boot core, interrupts masked, the other cores off.
+extern "C" void sheng_bt_sleep_rx_mask(int masked) {
+    static uint32_t armed;
+    if (!bt.tlmm.va || !bt.wake_irq) return;
+    volatile uint32_t *config = bt.tlmm.va + kRx * 4096 / 4 + 2;
+    if (masked) {
+        armed = *config & 1u;
+        if (armed) *config = *config & ~1u;
+    } else if (armed) {
+        *config = *config | 1u;
+        armed = 0u;
+    }
+    barrier();
+}
 struct proc;
 extern "C" {
 void proc_iterate(unsigned,int (*)(struct proc *,void *),void *,int (*)(struct proc *,void *),void *);

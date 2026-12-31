@@ -64,6 +64,7 @@ extern "C" void sheng_wifi_resume_output(void);
 extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));   // LegacyDisplayProbe.cpp
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
@@ -821,6 +822,8 @@ enum WifiCmdKind {
   kCmdDisconnect = 4,
   kCmdAbortScan = 5,
   kCmdClearCache = 6,
+  kCmdSleep = 7,
+  kCmdWake = 8,
 };
 
 struct WifiCmd {
@@ -851,6 +854,7 @@ struct WifiCmd {
 };
 
 WifiCmd *gCmdHead, *gCmdTail;
+bool gSleepRadioOff, gSleepM3;   // the command worker's: radio off, and MHI in M3, for the current system sleep
 
 // Disconnect and wait for lower station teardown (< NW_STA_AUTH) on the serialized command worker.
 int drain_disconnect_worker(unsigned timeout_ms) {
@@ -883,8 +887,62 @@ int drain_disconnect_worker(unsigned timeout_ms) {
   return ETIMEDOUT;
 }
 
+// Waits up to timeout_ms for the wireless worker to finish an MHI M3 request; its state, or NW_M3_BUSY.
+int wait_m3(unsigned timeout_ms) {
+  int state = NW_M3_BUSY;
+  for (unsigned waited = 0; waited < timeout_ms && (state = nw_wifi_m3_state()) == NW_M3_BUSY; waited += 10) {
+    sheng_wifi_wake();
+    IOSleep(10);
+  }
+  return state;
+}
+
+// System sleep with the radio off (UniXNU-sheng package/WifiNet.cpp sheng_wifi_sleep_radio): link down, radio off, and at level 2 the
+// WoW handshake and MHI M3 without a firmware reload. The control state keeps the radio wanted on, so wifid joins again after the wake.
+void radio_sleep(uint32_t level) {
+  nw_wifi_status now; nw_wifi_status_get(&now);
+  if (gSleepRadioOff || now.state == NW_STA_OFF) return;
+  // Nobody asked to leave the network: the link goes down as it does when it is lost, which is what makes wifid join again.
+  on_link_lost(3 /* deauthenticated because the station is leaving */);
+  nw_wifi_power(false);
+  if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
+  sheng_wifi_wake();
+  gSleepRadioOff = true;
+  gSleepM3 = false;
+  int state = NW_M3_AWAKE;
+  if (level >= 2u) {
+    for (unsigned waited = 0; waited < 2000 && nw_wifi_teardown_pending(); waited += 10) { sheng_wifi_wake(); IOSleep(10); }
+    nw_wifi_m3_request(1);
+    state = wait_m3(8000);
+    gSleepM3 = state == NW_M3_SUSPENDED || state == NW_M3_BUSY;
+  }
+  log(6, "wifi-net: radio off for sleep, m3 %d", state);
+}
+
+void radio_wake() {
+  if (!gSleepRadioOff) return;
+  gSleepRadioOff = false;
+  int state = NW_M3_AWAKE;
+  if (gSleepM3) {
+    // Out of M3 before the radio goes on: the power request must not run while the link is still suspended.
+    nw_wifi_m3_request(0);
+    for (unsigned round = 0; round < 800 && ((state = wait_m3(10)) == NW_M3_BUSY || state == NW_M3_SUSPENDED); ++round) IOSleep(1);
+    gSleepM3 = false;
+  }
+  nw_wifi_power(true);
+  if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
+  sheng_wifi_wake();
+  log(6, "wifi-net: radio on after sleep, m3 %d", state);
+}
+
 int exec_cmd(WifiCmd &c) {
   switch (c.kind) {
+  case kCmdSleep:
+    radio_sleep(c.scan_type);
+    return 0;
+  case kCmdWake:
+    radio_wake();
+    return 0;
   case kCmdPower: {
     nw_wifi_status rawNow; nw_wifi_status_get(&rawNow);
     const uint64_t now = continuous_ms();
@@ -2353,9 +2411,25 @@ extern "C" void fuxi_wifi_display_power(bool on) {
     wifiDisplayPowerApply(on);
   }
 }
+// Wi-Fi across a system sleep, kern.unixnu_wifi_sleep_off: 0 associated and idle, 1 radio off, 2 also MHI M3.
+extern "C" { volatile uint32_t sheng_wifi_sleep_off_enabled; }
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   const bool on = !sleeping;
-  __atomic_store_n(&gDisplayAsleep, on ? 0u : 1u, __ATOMIC_RELEASE);
-  __atomic_store_n(&gDisplayPowerWant, on ? 1u : 0u, __ATOMIC_RELEASE);
-  wifiDisplayPowerApply(on);
+  const uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
+  if (!on && level && gGrp) {
+    WifiCmd cmd{};
+    cmd.kind = kCmdSleep;
+    cmd.scan_type = level;
+    (void)submit_cmd(cmd);
+  }
+  if (on && gGrp && gSleepRadioOff) {
+    WifiCmd cmd{};
+    cmd.kind = kCmdWake;
+    (void)submit_cmd(cmd);
+  }
+  // With the panel off the radio stays in its panel-off state after the wake; fuxi_wifi_display_power follows the panel from there.
+  const bool panel = on && (!&native_legacy_panel_off || __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u);
+  __atomic_store_n(&gDisplayAsleep, panel ? 0u : 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gDisplayPowerWant, panel ? 1u : 0u, __ATOMIC_RELEASE);
+  wifiDisplayPowerApply(panel);
 }

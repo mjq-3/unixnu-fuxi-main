@@ -224,8 +224,20 @@ void boot_reset_watchdog_sleep_resume(void) {
     boot_reset_wdt_sleep[1] = boot_reset_wdt_sleep[1] + 1;
 }
 
+// Ends the pings and turns the watchdog off (gh_virt_wdt.c gh_disable_wdt). 0 when it is off.
+int boot_reset_watchdog_disarm(void) {
+    boot_reset_watchdog_stop();
+    return (int32_t)smc2(BR_WDT_CONTROL, BR_WDT_DISABLE, 0, NULL);
+}
+
 int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
     uint64_t since = 0;
+    if (__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE)) return 5;   // the ping thread of the last watchdog is still ending
+        if (text && cap) snprintf(text, cap, "watchdog: already armed");
+        return 0;
+    }
+    __atomic_store_n(&wdt_stopped, 0u, __ATOMIC_RELEASE);
     const int64_t status = (int64_t)smc2(BR_WDT_STATUS, 0, 0, &since);
     boot_reset_wdt_stats[0] = (int32_t)status;
     if (status != 0) {

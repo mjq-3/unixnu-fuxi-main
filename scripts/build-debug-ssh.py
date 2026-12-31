@@ -454,6 +454,10 @@ def main() -> None:
                     'com.apple.backboardd.hid.inject': True,
                     'com.apple.security.iokit-user-client-class': ['IOSurfaceRootUserClient'],
                     'com.apple.private.allow-iosurface': True,
+                    # cpusample reads thread states of other processes.
+                    'com.apple.system-task-ports': True,
+                    'com.apple.system-task-ports.control': True,
+                    'task_for_pid-allow': True,
                 },
                 args.pagesize,
                 work,

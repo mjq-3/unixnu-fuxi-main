@@ -7,6 +7,7 @@ images/BTFM.bin (FAT16), and images/NON-HLOS.bin (FAT16):
   - a740_zap.mbn      (odm/firmware/a740_zap.mbn)
   - vpu30_4v.mbn      (odm/firmware/vpu30_4v.mbn)
   - CAMERA_ICP.mbn    (odm/firmware/CAMERA_ICP.mbn)
+  - cs35l41/*         (odm/firmware/{cs35l41-dsp1-spk-prot.wmfw,{T,B}-cs35l41-dsp1-spk-prot.bin})
   - a740_sqe.fw       (vendor/firmware/a740_sqe.fw)
   - gmu_gen70200.bin  (vendor/firmware/gmu_gen70200.bin)
   - sensors-pack.bin  (built from odm/etc/sensors/config/*.json via QcomQshSensors/scripts/make-sensor-pack.py)
@@ -40,9 +41,15 @@ PINNED_FILES = {
     'CAMERA_ICP.mbn': (520856, '30da931f0c4371c34e144e072774708537218c999c51de472e02b1d88f1c72f1'),
     'a740_sqe.fw': (76724, '96fee336424b139100fc60b5b45a907360e4b3936d7e1d00406b9bd80ca48473'),
     'gmu_gen70200.bin': (66844, '1a2a419c39046d3141fc5fed5aa7f971de2db40cc7a1d89693c3e26fad64dd98'),
+    'cs35l41/cs35l41-dsp1-spk-prot.wmfw': (34068, 'c11cb3e25825c673a955a3519370ad77fbcd8bcf68808e8e34140a70caefcec4'),
+    'cs35l41/T-cs35l41-dsp1-spk-prot.bin': (5516, '1a19f41d89428d19eae6ab44ce79dc0a9cdd73d276344d38a9f2503ced27b576'),
+    'cs35l41/B-cs35l41-dsp1-spk-prot.bin': (5516, '67a3023c8c616f828961b0a649d39c7923d36029ffdf5e98dcc85c891189ded7'),
     'qca/hmtbtfw20.tlv': (None, 'e757354efe4af4260b47ca98da9023e8d90120f3652e836dfb2b72c5d9fb2720'),
     'qca/hmtnv20.bin': (None, '8c54ce84da45b71d8d5ec4063cd3d508a4083e0dd0dfb9e11fb7baed383a51e4'),
 }
+
+# Speaker amplifier Protection firmware and tuning.
+AMP_FILES = tuple(rel.split('/', 1)[1] for rel in PINNED_FILES if rel.startswith('cs35l41/'))
 
 SPARSE_MAGIC = 0xED26FF3A
 CHUNK_RAW = 0xCAC1
@@ -318,7 +325,8 @@ def main() -> None:
         extract_erofs_files(
             odm_img,
             odm_dir,
-            ['firmware/a740_zap.mbn', 'firmware/vpu30_4v.mbn', 'firmware/CAMERA_ICP.mbn'],
+            ['firmware/a740_zap.mbn', 'firmware/vpu30_4v.mbn', 'firmware/CAMERA_ICP.mbn',
+             *(f'firmware/{name}' for name in AMP_FILES)],
         )
         odm_img.unlink(missing_ok=True)
         extract_erofs_files(vendor_img, vendor_dir, ['firmware/a740_sqe.fw', 'firmware/gmu_gen70200.bin'])
@@ -328,6 +336,7 @@ def main() -> None:
             (odm_dir / 'firmware/a740_zap.mbn', CACHE_DIR / 'a740_zap.mbn'),
             (odm_dir / 'firmware/vpu30_4v.mbn', CACHE_DIR / 'vpu30_4v.mbn'),
             (odm_dir / 'firmware/CAMERA_ICP.mbn', CACHE_DIR / 'CAMERA_ICP.mbn'),
+            *((odm_dir / 'firmware' / name, CACHE_DIR / 'cs35l41' / name) for name in AMP_FILES),
             (vendor_dir / 'firmware/a740_sqe.fw', CACHE_DIR / 'a740_sqe.fw'),
             (vendor_dir / 'firmware/gmu_gen70200.bin', CACHE_DIR / 'gmu_gen70200.bin'),
         ]

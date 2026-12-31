@@ -126,6 +126,29 @@ static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
     if (q->on_server) q->on_server(q->on_server_context);
 }
 
+static int resume(QcomQrtr *q, uint32_t node, uint32_t port)
+{
+    uint8_t pkt[CTRL_BYTES] = {0};
+    put32(pkt, QCOM_QRTR_RESUME_TX);
+    put32(pkt + 4, q->local_node);
+    put32(pkt + 8, port);
+    if (emit(q, QCOM_QRTR_RESUME_TX, QCOM_QRTR_PORT_CTRL, node, QCOM_QRTR_PORT_CTRL, pkt, sizeof pkt)) return -1;
+    q->resumes_sent++;
+    return 0;
+}
+
+/* A sender stops for good at ten unconfirmed packets (net/qrtr/qrtr.c QRTR_TX_FLOW_HIGH), so a refused RESUME_TX is sent later. */
+static void settle_resumes(QcomQrtr *q)
+{
+    for (uint32_t i = 0; q->resumes_owed && i < q->local_count; ++i) {
+        if (!q->local[i].resume_owed) continue;
+        if (resume(q, q->local[i].resume_node, q->local[i].port)) return;
+        q->local[i].resume_owed = 0;
+        q->resumes_owed--;
+        q->resumes_late++;
+    }
+}
+
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
 {
     if (length < QCOM_QRTR_HEADER || le32(packet) != 1) {q->rx_bad++; return -1;}
@@ -134,19 +157,18 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
     if (size > length - QCOM_QRTR_HEADER) {q->rx_bad++; return -1;}
     const uint8_t *data = packet + QCOM_QRTR_HEADER;
     q->rx_packets++;
+    settle_resumes(q);
     if (type == QCOM_QRTR_DATA) {
         q->rx_data++;
         unsigned i = 0;
         while (i < q->local_count && q->local[i].port != dst_port) ++i;
         if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
         else q->rx_unrouted++;
-        if (confirm) {  /* the sender waits for this before it sends more to the port */
-            uint8_t pkt[CTRL_BYTES] = {0};
-            put32(pkt, QCOM_QRTR_RESUME_TX);
-            put32(pkt + 4, q->local_node);
-            put32(pkt + 8, dst_port);
-            if (!emit(q, QCOM_QRTR_RESUME_TX, QCOM_QRTR_PORT_CTRL, src_node, QCOM_QRTR_PORT_CTRL, pkt, sizeof pkt))
-                q->resumes_sent++;
+        /* the sender waits for this before it sends more to the port */
+        if (confirm && resume(q, src_node, dst_port) && i < q->local_count) {
+            q->resumes_owed += !q->local[i].resume_owed;
+            q->local[i].resume_owed = 1;
+            q->local[i].resume_node = src_node;
         }
         return 0;
     }
@@ -182,6 +204,7 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
 
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
+    settle_resumes(q);
     return emit(q, QCOM_QRTR_DATA, from_port, node, port, data, length);
 }
 

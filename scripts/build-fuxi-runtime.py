@@ -12,6 +12,7 @@ Invoked by unixnu.runtime with --request <request.json>:
   - Ath12kWifi userspace (unixnu-wpa_supplicant + fuxi-logdump + WCN7850 firmware)
   - QcaBluetooth userspace (BlueTool + bluetoothd + QcaBTType0.dylib + WCN7850 BT firmware)
   - QcomIris VPU firmware (vpu30_4v.mbn) + Titan 780 ICP firmware (CAMERA_ICP.mbn) + QcomQshSensors pack (sensors/pack.bin)
+  - CMCapture capability overlays + libunixnu_camera_caps.dylib (the same capabilities for the camera interface)
   - V57AP AppSync (UniXNUAppSync.dylib + libunixnu-ldid.dylib + installd/helper/SpringBoard)
   - Merged 16 KiB-signed OS xpc/launchd.plist + owner-trust.bundle
 """
@@ -106,7 +107,8 @@ def os_mount(image, work):
         except subprocess.CalledProcessError as exc:
             last_exc = exc
             out_txt = exc.output.decode('utf-8', 'replace') if isinstance(exc.output, bytes) else str(exc.output)
-            if attempt == 5 or ('busy' not in out_txt.lower() and 'temporarily unavailable' not in out_txt.lower()):
+            # hdiutil answers in the language of the machine
+            if attempt == 5 or not any(w in out_txt.lower() for w in ('busy', 'temporarily unavailable', '资源忙', '资源暂时不可用')):
                 raise SystemExit(f'hdiutil attach failed (attempt {attempt}): {out_txt}') from exc
             time.sleep(attempt)
     if attached is None:
@@ -180,6 +182,14 @@ def addon_hashes(path, work, system_executables=None):
             raise SystemExit('owner launchd cache requires its detached signature')
         hashes.append(verified_cdhash(cache, signature))
     return sorted(set(hashes))
+
+
+# CoreAnimation writes tone mapped HDR video to 'w30r' on a device without Apple's HDR hardware. The DPU cannot scan that format out and the GPU
+# driver converts it on the CPU. The option selects 'l10r' (0x6c313072), 10-bit RGB that both take as it is; QuartzCore keeps the float it
+# parses and reads its bits as the format code.
+OS_JOB_ENVIRONMENT = {
+    'com.apple.backboardd': {'CA_HDR_OUTPUT_PIXEL_FORMAT': '%.9g' % struct.unpack('<f', struct.pack('>4s', b'l10r')[::-1])[0]},
+}
 
 
 def merge_launchd_cache(source, daemons, destination, job_environment=None, job_overrides=None):
@@ -335,6 +345,28 @@ def build_apple_auth_store(device, work, pagesize):
         'binaries': built_bins,
         'compat': json.loads((compat_out / 'report.json').read_text()),
     }
+
+
+def build_camera_caps(device, work, pagesize):
+    stage = work / 'camera-caps'
+    lib_dir = stage / 'lib'
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    dylib = lib_dir / 'libunixnu_camera_caps.dylib'
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    run('xcrun', 'clang',
+        '-target', 'arm64e-apple-ios27.0',
+        '-isysroot', sdk,
+        '-dynamiclib', '-O2', '-g0', '-fobjc-arc',
+        '-Wall', '-Wextra',
+        '-Wl,-not_for_dyld_shared_cache',
+        '-install_name', '/usr/lib/' + dylib.name,
+        str(device / 'package/fuxi-camera-caps.m'),
+        '-framework', 'Foundation',
+        '-o', str(dylib))
+    dylib.chmod(0o755)
+    run('codesign', '--force', '--sign', '-', '--pagesize', str(pagesize),
+        '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.fuxi.camera-caps', str(dylib))
+    return {'lib_dir': lib_dir, 'cdhash': verified_cdhash(dylib)}
 
 
 def _der_wrap(tag: bytes, body: bytes) -> bytes:
@@ -570,9 +602,13 @@ def _runtime_fingerprint(request: dict, device: Path, tree: Path, pagesize: int,
         device / 'scripts/build-appsync.py',
         device / 'scripts/stage-video-firmware.py',
         device / 'scripts/stage-camera-firmware.py',
+        device / 'scripts/stage-audio-firmware.py',
+        device / '.cache/firmware/fuxi/cs35l41',
         device / 'scripts/stage-cmcapture-v57.py',
+        device / 'scripts/ipsw_remote.py',
         device / 'package/fuxi-logdump.m',
         device / 'package/fuxi-sh.m',
+        device / 'package/fuxi-camera-caps.m',
         device / 'drivers/AppleAuthStore',
         device / 'drivers/QcomSdx70Baseband/userspace',
         device / 'drivers/QcomSdx70Baseband/commcenter',
@@ -596,6 +632,8 @@ def _runtime_fingerprint(request: dict, device: Path, tree: Path, pagesize: int,
 
     for rel in (
         'scripts/build-native-metal-plugin.py',
+        'scripts/data/ios-shader-compiler-inputs.json',
+        'scripts/data/ios-air-fc-manifest.jsonl',
         'scripts/make-gpu-addon.py',
         'scripts/bundle-ipsw-trust.py',
         'scripts/addon-add-dir.py',
@@ -810,7 +848,8 @@ def _build_with_mount(request, out, work, summary, pagesize, device, seed, data_
                     mount / 'System/Library/xpc/launchd.plist',
                     merged_daemons,
                     wifi / 'xpc/launchd.plist',
-                    request.get('launchd_job_environment'),
+                    {label: {**OS_JOB_ENVIRONMENT.get(label, {}), **(request.get('launchd_job_environment') or {}).get(label, {})}
+                     for label in {**OS_JOB_ENVIRONMENT, **(request.get('launchd_job_environment') or {})}},
                     bluetooth_report.get('launchd_job_overrides') if bluetooth_report else None,
                 )
             cache_report.update(sign_launchd_cache(wifi / 'xpc/launchd.plist', pagesize=pagesize))
@@ -885,14 +924,25 @@ def _build_with_mount(request, out, work, summary, pagesize, device, seed, data_
             if True:
                 run(sys.executable, device / 'scripts/stage-cmcapture-v57.py',
                     '--os-root', mount,
-                    '--output', cmcam)
+                    '--output', cmcam,
+                    '--tele-output', work / 'cmcapture-tele',
+                    '--tele-cache', device / '.cache/cmcapture-tele')
             cmcam_report = json.loads((cmcam / 'report.json').read_text())
             candidate = work / 'cmcapture-v57-addon.bin'
-            script('addon-add-dir.py', addon, candidate, 'cmcapture-v57', cmcam / 'V57')
+            script('addon-add-dir.py', addon, candidate, 'cmcapture-v57', cmcam / 'V57',
+                   'cmcapture-tele', work / 'cmcapture-tele/V57')
             addon = out / 'gpuaddon.bin'
             candidate.replace(addon)
             (out / 'cmcapture-v57.json').write_bytes((cmcam / 'report.json').read_bytes())
             summary['cmcapture_v57'] = cmcam_report
+
+            # The same capabilities for the camera interface (libunixnu_camera_caps.dylib).
+            caps = build_camera_caps(device, work, pagesize)
+            candidate = work / 'camera-caps-addon.bin'
+            script('addon-add-dir.py', addon, candidate, 'lib', caps['lib_dir'])
+            addon = out / 'gpuaddon.bin'
+            candidate.replace(addon)
+            summary['camera_caps'] = {'cdhash': caps['cdhash']}
 
         # 8. Owner trust cache (Apple IPSW trust caches + all NGPUADD2 executable & launchd-cache CDHashes).
         hashes = addon_hashes(

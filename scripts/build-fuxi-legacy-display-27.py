@@ -124,7 +124,7 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,ui
 struct OriginalLegacySwapRequest;
 struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
 static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
-static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
+static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSwapInfoA={R['swap_info_a']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
@@ -324,6 +324,7 @@ gpu_probe_source = pkg / 'GpuPowerProbe.cpp'
 thermal_probe_source = pkg / 'ThermalProbe.cpp'
 thermal_level_source = pkg / 'ThermalLevel.cpp'
 cpufreq_probe_source = pkg / 'CpuFreqProbe.cpp'
+icc_source = pkg / 'FuxiIcc.cpp'
 
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(pkg)])
 
@@ -352,6 +353,9 @@ support.write_text(f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <pexpert/pexpert.h>
+extern "C" void fuxi_surface_attachments(OSObject *surface, void *out, size_t *bytes);  // IOSurface::getBulkAttachments
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" OSObject *native_legacy_surface_create(OSObject *,void *,OSDictionary *);
 extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
@@ -376,8 +380,47 @@ extern "C" uint32_t sheng_backlight_lpm_scale(uint32_t level) {{
 }}
 // Planar IOSurface getters (_native_legacy_surface_plane_*) are bound to real V57AP IOSurface
 // symbols via legacy-display-24A446-v57ap.json for DPU 9.0 VIG0 + CSC10 YUV direct scanout.
-// Keep native_legacy_surface_copy_value returning nullptr (matrixSeed==transferSeed==0, safe 601/709 default).
-extern "C" OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *) {{return nullptr;}}
+// The color attributes of a surface, as the names NativeLegacyDisplay.cpp compares. CoreVideo and CoreAnimation keep them as H.273 codes
+// in the bulk attachments (IOSurfaceColorAndSpatialKeysStruct: matrix +0x3a, primaries +0x3b, transfer function +0x3c, EDR factor +0x5c).
+// Boot-arg fb-attributes: bit 0 gives the DPU the YCbCr matrix (default), bit 1 prints each new combination of format and attributes.
+// With 0 the matrix follows the height, 601 up to 576 lines and 709 above.
+extern "C" OSObject *native_legacy_surface_copy_value(OSObject *surface, const char *key, uint32_t *seed) {{
+    static uint32_t mode = ~0u;
+    if (mode == ~0u) {{
+        uint32_t v = 1u;
+        PE_parse_boot_argn("fb-attributes", &v, sizeof(v));
+        mode = v & 3u;
+    }}
+    if (seed) *seed = 0u;
+    if (!mode || !surface || !key) return nullptr;
+    const bool matrix = !strcmp(key, "YCbCrMatrix");
+    if (!matrix && !(mode & 2u)) return nullptr;
+    uint8_t all[0x84] = {{}};
+    size_t bytes = sizeof(all);
+    fuxi_surface_attachments(surface, all, &bytes);
+    if (mode & 2u) {{
+        static uint64_t seen[16];
+        static uint32_t count;
+        uint32_t factor = 0u;
+        memcpy(&factor, all + 0x5c, sizeof(factor));
+        const uint32_t format = native_legacy_surface_format(surface);
+        const uint64_t now = uint64_t(format) << 32 | uint64_t(all[0x3a]) << 24 | uint64_t(all[0x3c]) << 16 | ((factor >> 8) & 0xffffu);
+        bool known = count >= 16u;
+        for (uint32_t i = 0; i < count && !known; ++i) known = seen[i] == now;
+        if (!known) {{
+            seen[count++] = now;
+            printf("fuxi-fb: surface format 0x%x matrix %u primaries %u transfer %u edr 0x%x/0x100000\\n",
+                   format, all[0x3a], all[0x3b], all[0x3c], factor);
+        }}
+    }}
+    if (!matrix || !(mode & 1u)) return nullptr;
+    switch (all[0x3a]) {{
+        case 1: return OSString::withCString("ITU_R_709_2");
+        case 5: case 6: return OSString::withCString("ITU_R_601_4");
+        case 9: return OSString::withCString("ITU_R_2020");
+        default: return nullptr;
+    }}
+}}
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {{
     if(!root || !width || !height || width>16384 || height>16384)return nullptr;
     const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
@@ -454,6 +497,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_ThermalLevel.cpp',
      OUT / 'ThermalLevel.o', thermal_level_late])
 compile_cpp(cpufreq_probe_source, OUT / 'CpuFreqProbe.o', extra=['-I', str(pkg)])
+compile_cpp(icc_source, OUT / 'FuxiIcc.o', extra=['-I', str(pkg)])
 compile_cpp(gpu_probe_source, OUT / 'GpuPowerProbe.o', extra=[
     '-I', str(pkg),
     '-I', str(ROOT / 'drivers/Adreno740'),
@@ -545,7 +589,7 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'BoardClock.o',
-     OUT / 'ThermalProbe.o', thermal_level_late, OUT / 'CpuFreqProbe.o', OUT / 'GpuPowerProbe.o',
+     OUT / 'ThermalProbe.o', thermal_level_late, OUT / 'CpuFreqProbe.o', OUT / 'FuxiIcc.o', OUT / 'GpuPowerProbe.o',
      gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      netstack_late])
@@ -582,8 +626,13 @@ sources = [
     pkg / 'ThermalLevel.h',
     pkg / 'ThermalPolicy.h',
     pkg / 'CpuFreqSnapshot.h',
+    pkg / 'FuxiCpuDcvs.h',
+    pkg / 'FuxiIcc.h',
+    pkg / 'FuxiIccKalama.h',
+    pkg / 'QcomRpmh.h',
     pkg / 'ShengPowerPolicy.h',
     cpufreq_probe_source,
+    icc_source,
     gpu_probe_source,
     pkg / 'GpuPowerBoard.h',
     pkg / 'GpuDcvsPolicy.h',

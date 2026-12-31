@@ -10,15 +10,22 @@
 // per APID in the "chnls" window +0x100 ACC_ENABLE, +0x104 IRQ_STATUS, +0x108 IRQ_CLEAR; the owner's accumulated status words at "intr" +
 // 0x1000 * EE + 4 * word; in the peripheral 0x10 RT_STS, 0x11 SET_TYPE, 0x12 POLARITY_HIGH, 0x13 POLARITY_LOW, 0x14 LATCHED_CLR, 0x15 EN_SET.
 // The interrupt handler acknowledges and wakes one thread; the thread reads the three levels and reports a change. Nothing polls.
+// The PMK8550 RTC alarm (pmk8550.dtsi rtc@6100: SID 0, peripheral 0x62, interrupt 1, rising edge) arrives on the same line, so it
+// ends a platform sleep as the power key does, with the application processor's own timers off. Registers and order as rtc-pm8xxx.c
+// (pmk8350_regs, pm8xxx_rtc_set_alarm, pm8xxx_alarm_trigger) and spmi-pmic-arb.c (qpnpint_irq_set_type).
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/IOLocks.h>
+#include <mach/mach_time.h>
+#include "FuxiRtcAlarm.h"
 extern "C" {
 #include "BootResetCore.h"
 }
+#include "BoardClock.h"
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" void fuxi_cpufreq_display_power(bool on);
@@ -27,10 +34,16 @@ extern "C" void fuxi_wifi_display_power(bool on);
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
+// [0] state (0 not set up, 1 ready, negative: the step that failed), [1] alarms armed, [2] alarms fired, [3] last arm result, [4] alarm
+// APID, [5] the RTC counter at the last arm, [6] the alarm value, [7] last control readback
+extern "C" {volatile int32_t fuxi_rtc_alarm_stats[8];}
+extern "C" {volatile uint32_t fuxi_power_key_edges;}   // presses and releases of the power key taken by the interrupt handler
 
 namespace {
 constexpr uint64_t kCore = 0xc400000, kObsrvr = 0xc440000, kChnls = 0xc500000, kIntr = 0xc4c0000, kCnfg = 0xc42d000, kPdc = 0xb220000;
-constexpr uint32_t kPonPpid = 0x013, kGpioPpid = 0x18d;
+constexpr uint32_t kPonPpid = 0x013, kGpioPpid = 0x18d, kAlarmPpid = 0x062;
+constexpr uint8_t kAlarmIrqBit = 1u << 1;
+constexpr uint8_t kAlarmData = 0x40, kAlarmCtrl = 0x46, kAlarmCtrl2 = 0x48, kAlarmEnable = 1u << 7, kAlarmClear = 1u << 0;
 constexpr uint8_t kPowerBit = 1u << 7, kResinBit = 1u << 6, kGpioBit = 1u << 0;
 constexpr uint32_t kAccEnable = 0x100, kIrqStatus = 0x104, kIrqClear = 0x108;
 constexpr uint8_t kRtSts = 0x10, kSetType = 0x11, kPolHigh = 0x12, kPolLow = 0x13, kLatchedClr = 0x14, kEnSet = 0x15;
@@ -41,7 +54,8 @@ constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVol
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gCore, gCnfg, gObs, gChn, gIntr, gPdc;
 br_arbiter gArb;
-int gPon = -1, gGpio = -1;
+int gPon = -1, gGpio = -1, gAlarm = -1, gRtc = -1;
+IOSimpleLock *gAlarmLock;
 uint32_t gApids;
 volatile uint32_t gEvents;
 // Report bits of the buttons whose interrupt fired since the thread last looked (both edges), so a press released before the thread
@@ -87,6 +101,47 @@ int armPeripheral(int apid, uint8_t bits) {
     return rc;
 }
 
+// One to four bytes to a peripheral this side owns, the first byte in the low bits (spmi-pmic-arb.c pmic_arb_write_cmd).
+int writeBytes(int apid, uint8_t reg, unsigned bytes, uint32_t value) {
+    volatile uint32_t *ch = gChn.va + (BR_CHNL_APID_STRIDE * (uint32_t)apid) / 4;
+    ch[BR_WDATA0 / 4] = value;
+    ch[BR_CMD / 4] = br_cmd(BR_OP_EXT_WRITEL, reg, static_cast<uint8_t>(bytes - 1));
+    return br_wait(ch);
+}
+// Alarm off and its event cleared, as pm8xxx_alarm_trigger does. gAlarmLock held.
+int alarmOff() {
+    uint8_t ctrl = 0, ctrl2 = 0;
+    int rc = br_read8(gObs.va, &gArb, gAlarm, kAlarmCtrl, &ctrl);
+    if (!rc) rc = br_write8(gChn.va, gAlarm, kAlarmCtrl, ctrl & static_cast<uint8_t>(~kAlarmEnable));
+    if (!rc) rc = br_read8(gObs.va, &gArb, gAlarm, kAlarmCtrl2, &ctrl2);
+    if (!rc) rc = br_write8(gChn.va, gAlarm, kAlarmCtrl2, ctrl2 | kAlarmClear);
+    return rc;
+}
+// The alarm's interrupt: rising edge, latched state cleared, enabled. The alarm itself stays off until it is armed.
+void setupAlarm() {
+    gAlarm = findApid(kAlarmPpid);
+    int owner = -1;
+    gRtc = bc_find(&gArb, gApids, BC_RTC_PPID, &owner);
+    fuxi_rtc_alarm_stats[4] = gAlarm;
+    if (gAlarm < 0 || gRtc < 0) {fuxi_rtc_alarm_stats[0] = -1; return;}
+    gAlarmLock = IOSimpleLockAlloc();
+    if (!gAlarmLock) {fuxi_rtc_alarm_stats[0] = -2; return;}
+    uint8_t type = 0, high = 0, low = 0;
+    int rc = alarmOff();
+    if (!rc) rc = br_read8(gObs.va, &gArb, gAlarm, kSetType, &type);
+    if (!rc) rc = br_read8(gObs.va, &gArb, gAlarm, kPolHigh, &high);
+    if (!rc) rc = br_read8(gObs.va, &gArb, gAlarm, kPolLow, &low);
+    if (!rc) rc = br_write8(gChn.va, gAlarm, kSetType, type | kAlarmIrqBit);
+    if (!rc) rc = br_write8(gChn.va, gAlarm, kPolHigh, high | kAlarmIrqBit);
+    if (!rc) rc = br_write8(gChn.va, gAlarm, kPolLow, low & static_cast<uint8_t>(~kAlarmIrqBit));
+    if (!rc) rc = br_write8(gChn.va, gAlarm, kLatchedClr, kAlarmIrqBit);
+    if (!rc) rc = br_write8(gChn.va, gAlarm, kEnSet, kAlarmIrqBit);
+    if (rc) {fuxi_rtc_alarm_stats[3] = rc; fuxi_rtc_alarm_stats[0] = -3; return;}
+    *apidReg(gAlarm, kAccEnable) = 1;
+    __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_store_n(&fuxi_rtc_alarm_stats[0], 1, __ATOMIC_RELEASE);
+}
+
 // Primary interrupt context: acknowledge in the arbiter and the peripheral, then wake the thread. An APID that is not ours but raised
 // the line only gets its arbiter status cleared (mainline cleanup_irq): reading another APID's registers can end in a synchronous
 // external abort (int-227 panicked reading ACC_ENABLE of APIDs it did not own).
@@ -97,6 +152,19 @@ void buttonsIrq(void *) {
         while (pending) {
             const int apid = (int)(word * 32 + __builtin_ctz(pending));
             pending &= pending - 1;
+            if (apid == gAlarm) {
+                const uint32_t status = *apidReg(apid, kIrqStatus);
+                *apidReg(apid, kIrqClear) = status;
+                if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
+                if (gAlarmLock && (status & kAlarmIrqBit)) {
+                    IOSimpleLockLock(gAlarmLock);
+                    (void)alarmOff();
+                    IOSimpleLockUnlock(gAlarmLock);
+                    __atomic_fetch_add(&fuxi_rtc_alarm_stats[2], 1, __ATOMIC_ACQ_REL);
+                }
+                ours = true;
+                continue;
+            }
             if (apid != gPon && apid != gGpio) {
                 *apidReg(apid, kIrqClear) = 0xff;
                 native_buttons_stats[6] = native_buttons_stats[6] + 1;
@@ -106,7 +174,7 @@ void buttonsIrq(void *) {
             *apidReg(apid, kIrqClear) = status;
             if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
             uint32_t edges = 0;
-            if (apid == gPon) {if (status & kPowerBit) edges |= kReportPower; if (status & kResinBit) edges |= kReportVolumeDown;}
+            if (apid == gPon) {if (status & kPowerBit) {edges |= kReportPower; __atomic_fetch_add(&fuxi_power_key_edges, 1u, __ATOMIC_RELEASE);} if (status & kResinBit) edges |= kReportVolumeDown;}
             else if (status & kGpioBit) edges |= kReportVolumeUp;
             __atomic_fetch_or(&gEdges, edges, __ATOMIC_RELEASE);
             ours = true;
@@ -160,6 +228,7 @@ bool setup() {
     int rc = armPeripheral(gPon, kPowerBit | kResinBit);
     if (!rc && gGpio >= 0) rc = armPeripheral(gGpio, kGpioBit);
     if (rc) {fail(5, rc); return false;}
+    setupAlarm();
     // PDC pin 1: level high, enabled.
     const uint32_t pdcVersion = gPdc.va[kPdcVersion / 4];
     native_buttons_stats[7] = (int32_t)pdcVersion;
@@ -180,8 +249,8 @@ bool setup() {
     }
     if (rc) {fail(6, rc); return false;}
     native_buttons_stats[0] = 3;
-    printf("[fuxi-buttons] armed: arbiter=0x%x apids=%u pon_apid=%d gpio_apid=%d pdc=0x%x initial=0x%x\n", version, gApids, gPon, gGpio,
-           (unsigned)native_buttons_stats[7], pressed());
+    printf("[fuxi-buttons] armed: arbiter=0x%x apids=%u pon_apid=%d gpio_apid=%d pdc=0x%x initial=0x%x rtc alarm=%d apid=%d\n", version, gApids,
+           gPon, gGpio, (unsigned)native_buttons_stats[7], pressed(), fuxi_rtc_alarm_stats[0], gAlarm);
     return true;
 }
 
@@ -274,9 +343,41 @@ extern "C" void fuxi_buttons_set_sink(void (*sink)(void *, uint32_t), void *cont
 // Hardware buttons are delivered natively via FuxiHidButtons (IOHIDEventService), not NativeHidInput report 2.
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
 
+extern "C" int fuxi_rtc_alarm_arm(uint32_t seconds) {
+    if (__atomic_load_n(&fuxi_rtc_alarm_stats[0], __ATOMIC_ACQUIRE) != 1 || !seconds) return -1;
+    const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gAlarmLock);
+    uint32_t now = 0;
+    uint8_t ctrl = 0;
+    int rc = alarmOff();
+    if (!rc) rc = br_write8(gChn.va, gAlarm, kLatchedClr, kAlarmIrqBit);
+    if (!rc) rc = bc_counter(gObs.va, &gArb, gRtc, &now);
+    const uint32_t at = now + seconds;
+    if (!rc) rc = writeBytes(gAlarm, kAlarmData, 4, at);
+    if (!rc) rc = br_read8(gObs.va, &gArb, gAlarm, kAlarmCtrl, &ctrl);
+    if (!rc) rc = br_write8(gChn.va, gAlarm, kAlarmCtrl, ctrl | kAlarmEnable);
+    if (!rc) rc = br_read8(gObs.va, &gArb, gAlarm, kAlarmCtrl, &ctrl);
+    if (!rc && !(ctrl & kAlarmEnable)) rc = 40;
+    fuxi_rtc_alarm_stats[5] = static_cast<int32_t>(now);
+    fuxi_rtc_alarm_stats[6] = static_cast<int32_t>(at);
+    fuxi_rtc_alarm_stats[7] = ctrl;
+    fuxi_rtc_alarm_stats[3] = rc;
+    if (!rc) fuxi_rtc_alarm_stats[1] = fuxi_rtc_alarm_stats[1] + 1;
+    IOSimpleLockUnlockEnableInterrupt(gAlarmLock, irq);
+    return rc;
+}
+
+extern "C" void fuxi_rtc_alarm_disarm(void) {
+    if (__atomic_load_n(&fuxi_rtc_alarm_stats[0], __ATOMIC_ACQUIRE) != 1) return;
+    const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gAlarmLock);
+    (void)alarmOff();
+    IOSimpleLockUnlockEnableInterrupt(gAlarmLock, irq);
+}
+
+extern "C" int fuxi_buttons_sleep_ready(void) {return native_buttons_stats[0] == 3 ? 1 : 0;}
+
 extern "C" int fuxi_buttons_sleep_should_wake(void) {
-    if (!gIntr.va || !gChn.va || gPon < 0 || !gApids) return 0;
-    int wake = 0;
+    if (!gIntr.va || !gChn.va || gPon < 0 || !gApids) return FuxiButtonsWakeNone;
+    int wake = FuxiButtonsWakeNone;
     for (uint32_t word = 0; word * 32u < gApids; ++word) {
         uint32_t pending = gIntr.va[word];
         while (pending) {
@@ -286,11 +387,14 @@ extern "C" int fuxi_buttons_sleep_should_wake(void) {
                 const uint32_t st = *apidReg(apid, kIrqStatus);
                 if (st & kPowerBit) {
                     // Keep PON status latched so buttonsIrq delivers the power press after wake.
-                    wake = 1;
+                    wake = FuxiButtonsWakePower;
                 } else {
                     *apidReg(apid, kIrqClear) = st;
                     if (st) br_write8(gChn.va, apid, kLatchedClr, static_cast<uint8_t>(st));
                 }
+            } else if (apid == gAlarm) {
+                // Left pending: buttonsIrq turns the alarm off and counts it after wake.
+                if (wake == FuxiButtonsWakeNone) wake = FuxiButtonsWakeAlarm;
             } else if (apid == gGpio) {
                 const uint32_t st = *apidReg(apid, kIrqStatus);
                 *apidReg(apid, kIrqClear) = st;

@@ -182,6 +182,21 @@ text_fixups = [
   "dyld_shared_cache_arm64e.13,1f29ec,78a20039,7fa20039",
   "dyld_shared_cache_arm64e.13,1f2a3c,68a24039,28008052",
   "dyld_shared_cache_arm64e.13,1f2a88,68a24039,28008052",
+  # V57AP (24A446) SpringBoardHome SBHScreenTypeForBounds: 360x800 pt matches no listed iPhone size and takes the last
+  # entry. Select D93Zoomed (26, iPhone 16 Pro / 17 family with an island; same 320x693 pt icon layout) for it instead of
+  # D22Zoomed (4, iPhone X notch), so UIKit and SystemStatusUI pick a DynamicSplit status bar.
+  "dyld_shared_cache_arm64e.17,4b7b484,89008052,49038052",
+  # V57AP (24A446) SpringBoard UISDisplaySingleRectShape for screen types 25/26: sensor area in panel pixels (3 px/pt),
+  # x=398 y=9 w=284 h=110. Size is Apple's compact island; it is centered on the punch hole, center (540,64) radius 34 px
+  # (config_mainBuiltInDisplayCutout in LineageOS/android_device_xiaomi_fuxi FrameworkResOverlayFuxi config.xml:482).
+  "dyld_shared_cache_arm64e.36,4d51f30,1f000071c8260090007945fdc8260090,0810611ec82600900b7945fda82600f0",
+  "dyld_shared_cache_arm64e.36,4d51f40,018545fd2b1c601ec8260090008945fd,090d44fd080fe8d20800dcf20c01679e",
+  "dyld_shared_cache_arm64e.36,4d51f50,c8260090018d45fd,0a50641e7c000014",
+  # V57AP (24A446) SpringBoardUIServices SBUISystemApertureLayoutMetrics: the island matches the sensor area above.
+  # _minimumScreenEdgeInset for artwork subtype 2622: 14 pt -> 3 pt. _device6_3or6_9InchPredatesCompactIslandWidth -> NO
+  # (94.67x36.67 pt compact island instead of 125 pt).
+  "dyld_shared_cache_arm64e.09,799a318,880500b008cd41fd,0810611e1f2003d5",
+  "dyld_shared_cache_arm64e.09,799a290,00817b39,00008052",
 ]
 # Static switches (owner-staged-apps, owner-dataprotect, uefi-watchdog, timebase-user, cs-lazy,
 # armcpu-edge, armcpu-psci-idle, wifi-aspm, native-ufs-ah8, vsync-fixed, boot-payload-release,
@@ -219,6 +234,9 @@ kernel_args = [
   "dpu-ubwc=2",
   "dpu-vblank=1",
   "vsync=120",
+  "h16-plat=0x61",
+  "camera-caps=1",
+  "fb-attributes=0",
   "ca-triple-buffer=1",
   "fb-gpu=1",
   "fb-bgra=1",
@@ -265,7 +283,7 @@ wifi_launchd_cache = true
 wifi_bin_prefix = "wifi-bin"
 bluetooth_tool = "scripts/build-bluetooth-userspace.py"
 bluetooth_target = "ios27"
-firmware_tools = ["scripts/stage-video-firmware.py", "scripts/stage-camera-firmware.py"]
+firmware_tools = ["scripts/stage-video-firmware.py", "scripts/stage-camera-firmware.py", "scripts/stage-audio-firmware.py"]
 appsync = true
 apple_auth_compat = true
 cellular = true
@@ -323,10 +341,13 @@ model = "V57AP"
 "artwork-device-subtype" = 2622
 "ui-reachability" = 1
 "ui-pip" = 1
+# Stock V57AP DeviceTree.v57ap.im4p /product value; MobileGestalt DeviceSupportsDynamicIsland is true when it is nonzero.
+"island-notch-location" = 144
 
 [adt.product.bytes]
-# 24/1 (24.0 pt = 72 px @3x) physical bezel alignment for Xiaomi 13 OLED.
-"display-corner-radius" = "1800000001000000"
+# u32 numerator, u32 denominator: 118/3 = 39.33 pt. The panel corner radius is 118 px (rounded_corner_radius_top/bottom in
+# LineageOS/android_device_xiaomi_fuxi FrameworkResOverlayFuxi dimens.xml) at 3 px/pt.
+"display-corner-radius" = "7600000003000000"
 
 [adt.buttons.string]
 compatible = "buttons"

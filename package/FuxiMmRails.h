@@ -5,6 +5,7 @@
 #ifndef FUXI_MM_RAILS_H
 #define FUXI_MM_RAILS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -103,11 +104,25 @@ static inline void fuxi_mm_rail_commit_put(FuxiMmRailState *st, uint32_t client_
     }
 }
 
-/* Kernel API (implemented in FuxiMmRails.cpp, serialized under AppsSmmuLock). */
+/* Kernel API (implemented in FuxiMmRails.cpp). The functions may sleep; call them without sm8550_apps_smmu_lock held. */
 int fuxi_mm_rail_get(uint32_t client_bit);
 void fuxi_mm_rail_put(uint32_t client_bit);
 uint32_t fuxi_mm_rail_active_mask(void);
 uint32_t fuxi_mm_rail_clients_mask(void);
+/* One line of text about the rails and the display clock for kern.unixnu_mm; may sleep. */
+size_t fuxi_mm_rail_text(char *out, size_t capacity);
+/* kern.unixnu_mm_idle: 1 lets the rails follow the display's clock while no camera or video client holds them, 0 keeps them nominal. */
+int fuxi_mm_idle_control(int set, int value);
+
+/* The camera's bandwidth on one of its three ports of the multimedia network, in bytes per second as the stock camera driver counts
+ * it: HF the sum of the ISP paths (IFE, SFE), SF the sum of IPE, BPS and JPEG, ICP the firmware's own traffic. It holds until the
+ * next call and is dropped by fuxi_mm_rail_put(FUXI_MM_CLIENT_CAMERA). 0, -EINVAL, -ENODEV without the camera's rail client, or
+ * the error of the vote, which then stays at the previous value. */
+enum { FUXI_CAMERA_PORT_HF, FUXI_CAMERA_PORT_SF, FUXI_CAMERA_PORT_ICP };
+int fuxi_camera_set_bw(uint32_t port, uint64_t ab_bytes_per_s, uint64_t ib_bytes_per_s);
+/* The video codec's bandwidth to the DDR and to the LLCC in kB/s, the sum over the running sessions, for as long as its rail client
+ * is held. Same return values. */
+int fuxi_video_set_bw(uint32_t ddr_kbps, uint32_t llcc_kbps);
 
 #ifdef __cplusplus
 }

@@ -35,7 +35,8 @@ struct QcomQrtr {
     uint8_t hello_sent, hello_received;
     QcomQrtrSend send;
     void *send_context;
-    struct {uint32_t service, instance, port; uint8_t announced; QcomQrtrReceive receive; void *context;} local[QCOM_QRTR_MAX_LOCAL];
+    struct {uint32_t service, instance, port, resume_node; uint8_t announced, resume_owed; QcomQrtrReceive receive; void *context;}
+        local[QCOM_QRTR_MAX_LOCAL];
     uint32_t local_count;
     struct {uint32_t service, instance, node, port;} remote[QCOM_QRTR_MAX_REMOTE];
     uint32_t remote_count;
@@ -44,7 +45,8 @@ struct QcomQrtr {
     QcomQrtrNotify on_server;
     void *on_server_context;
     /* counters for the log */
-    uint32_t rx_packets, rx_data, rx_bad, rx_unrouted, tx_packets, tx_refused, resumes_sent;
+    uint32_t rx_packets, rx_data, rx_bad, rx_unrouted, tx_packets, tx_refused, resumes_sent, resumes_late;
+    uint32_t resumes_owed; /* RESUME_TX packets the send callback refused, to be sent with the next packet in or out */
 };
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context);

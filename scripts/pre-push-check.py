@@ -84,9 +84,11 @@ def check_configs():
     if 'vsync-fixed=0' in kernel_args:
         raise CheckFailure('board.toml kernel_args must not force vsync-fixed=0 (must use locked vsync-fixed=1)')
 
-    fixup_re = re.compile(r'^[A-Za-z0-9._-]+,[0-9a-fA-F]+,[0-9a-fA-F]{8},[0-9a-fA-F]{8}$')
+    # Same format as UniXNU scripts/unixnu/payload.py: 1 to 16 bytes, original and replacement of equal length.
+    fixup_re = re.compile(r'[A-Za-z0-9_.\-]{1,63},[0-9a-fA-F]{1,16},((?:[0-9a-fA-F]{2}){1,16}),((?:[0-9a-fA-F]{2}){1,16})')
     for fx in board['payload'].get('text_fixups', []):
-        if not fixup_re.fullmatch(fx):
+        match = fixup_re.fullmatch(fx)
+        if not match or len(match[1]) != len(match[2]):
             raise CheckFailure(f'Malformed text_fixup in board.toml: {fx!r}')
 
     for item in board['kernel'].get('archives', []):
@@ -169,8 +171,8 @@ def check_configs():
         raise CheckFailure('BootWatchdogPolicy.c must not set vsync-fixed=0 (must default to vsync-fixed=1)')
     for required_builtin in ('acm_fastsim=1', 'exec-env=iconservicesagent:CI_ENABLE_MPS=0', 'ci-mps=0', 'no-lc=1',
                              'gpu-owned-coherent=1', 'log=1', 'vsync-fixed=1', 'wifi-aspm=1',
-                             'native-ufs-ah8=15', 'armcpu-psci-idle=2', 'armcpu-edge=1',
-                             'gpu-dcvs-boost-ms=100', 'gpu-dcvs-hid-boost=1', 'lite=0'):
+                             'native-ufs-ah8=15', 'armcpu-psci-idle=5', 'armcpu-edge=1',
+                             'lite=0'):
         if required_builtin not in joined_policy:
             raise CheckFailure(f'BootWatchdogPolicy.c missing built-in switch: {required_builtin}')
     if 'com.apple.centaurid' not in joined_policy:

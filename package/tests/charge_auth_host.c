@@ -1,10 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Host ASan/UBSan test for ShengChargeAuth.c (single-cell Xiaomi 13 BP4G + Mac USB host guard):
- *  - Verifies FG1 auth goes directly to ChargeCheckPdVerified (NEVER probes 0xa5 SlaveAuthentic).
- *  - Verifies non-PPS PDO2 (Mac USB-C / fixed PDO) NEVER enters ChargeHostRole (no SET_UOR).
- *  - Verifies PPS APDO PDO2 ((pdo2 >> 30) == 3) enters ChargeHostRole on SVID retry 3 and aborts
- *    cleanly without disrupting USB when host_ready == -16 (-EBUSY).
- *  - Verifies diagnostic properties use XM_PROP_PPS_PTF (0xde) and never OOB 0xe7 or dual-CP 0x1c/0x1e/0x31. */
+/* Plays the charger DSP against ShengChargeAuth.c: read-only without mi-pps, a computer (no second PDO, or the USB host guard) keeps
+ * its data role, and a Xiaomi adapter gets the writes in the vendor daemon's order. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,91 +14,109 @@ static void put32(uint8_t *p, uint32_t v) {
 static uint32_t get32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
-
 static void fake_random(void *buf, uint32_t n) { memset(buf, 0x5a, n); }
 static void fake_hmac(const uint8_t *k, uint32_t kl, const uint8_t *m, uint32_t ml, uint8_t out[32]) {
     (void)k; (void)kl; (void)m; (void)ml;
     memset(out, 0xa5, 32);
 }
 
-static void reply_scalar(ShengChargeAuth *a, uint32_t op, uint32_t prop, uint32_t val, int32_t rc, uint64_t now) {
-    uint8_t rsp[24];
-    put32(rsp + 0, 32778u);
-    put32(rsp + 4, 1u);
-    put32(rsp + 8, op);
-    put32(rsp + 12, prop);
-    put32(rsp + 16, val);
-    put32(rsp + 20, (uint32_t)rc);
-    assert(sheng_charge_auth_receive(a, rsp, sizeof(rsp), now) == 1);
+typedef struct {
+    uint32_t pdo2;
+    int host;          /* what the USB-C side answers in ChargeHostRole */
+    uint32_t uvdm;     /* uvdm_state */
+    uint32_t writes[16], values[16];
+    unsigned count, swaps;
+} Dsp;
+
+static void run(ShengChargeAuth *a, Dsp *d, uint64_t *now) {
+    for (unsigned step = 0; step < 400; ++step) {
+        uint8_t req[SHENG_CHARGE_REQUEST_BYTES], rsp[SHENG_CHARGE_REQUEST_BYTES] = {0};
+        if (a->state == ChargeHostRole && *now >= a->due_ms) {
+            if (!d->swaps) d->swaps = 1;
+            a->host_ready = d->host;
+        }
+        const uint32_t n = sheng_charge_auth_next(a, *now, req);
+        if (!n) {
+            const uint32_t wait = sheng_charge_auth_wait_ms(a, *now);
+            if (!wait) return;
+            *now += wait;
+            continue;
+        }
+        const uint32_t op = get32(req + 8), prop = get32(req + (n == 24 ? 16 : 12));
+        memcpy(rsp, req, 12);
+        put32(rsp + 12, prop);
+        if (op == 0x51u) {
+            assert(d->count < 16);
+            d->writes[d->count] = prop;
+            d->values[d->count++] = n == 24 ? get32(req + 20) : 0;
+            if (prop >= 0x0du && prop <= 0x13u) d->uvdm = prop - 0x0cu;
+        } else if (n > 24) {
+            memset(rsp + 16, 0xa5, n - 16);
+            assert(sheng_charge_auth_receive(a, rsp, n, *now) == 1);
+            continue;
+        } else {
+            const uint32_t value = prop == 0x03u ? 1u : prop == 0x15u ? 31u : prop == 0x17u ? 0x2717u :
+                                   prop == 0x19u ? d->pdo2 : prop == 0x1au ? d->uvdm : 0u;
+            put32(rsp + 16, value);
+        }
+        assert(sheng_charge_auth_receive(a, rsp, 24, *now) == 1);
+    }
+    assert(!"no end");
 }
 
 int main(void) {
     const ShengChargeCrypto crypto = { fake_random, fake_hmac };
-
-    /* 1. Non-PPS PDO2 (Mac USB-C host: fixed 5V PDO = 0x08019096, bits 31:30 == 0):
-     *    Must NOT probe 0xa5 and must NEVER enter ChargeHostRole even when SVID == 0. */
     ShengChargeAuth a;
-    sheng_charge_auth_init(&a, &crypto);
     uint64_t now = 1000;
-    sheng_charge_auth_observe(&a, 1, 6, now);
 
-    int saw_pps_ptf_0xde = 0;
-    for (unsigned step = 0; step < 64; ++step) {
-        uint8_t req[SHENG_CHARGE_REQUEST_BYTES];
-        uint32_t n = sheng_charge_auth_next(&a, now, req);
-        if (!n) {
-            assert(a.state != ChargeHostRole);
-            uint32_t w = sheng_charge_auth_wait_ms(&a, now);
-            if (!w) break;
-            now += w;
-            continue;
-        }
-        const uint32_t op = get32(req + 8);
-        const uint32_t prop = get32(req + (n == 24 ? 16 : 12));
-        /* Single-cell Xiaomi 13 invariants: never probe slave FG 0xa5, OOB 0xe7, dual-CP 0x1c/0x1e, or 0x31 */
-        assert(prop != 0xa5u && prop != 0xe7u && prop != 0x1cu && prop != 0x1eu && prop != 0x31u);
-        if (prop == 0xdeu) saw_pps_ptf_0xde = 1;
-        uint32_t val = 0;
-        if (prop == 0x03u) val = 1u;          /* FG1 already authentic */
-        else if (prop == 0x19u) val = 0x08019096u; /* Fixed 5V PDO (NOT PPS APDO) */
-        else if (prop == 0x17u) val = 0u;     /* No Xiaomi SVID on Mac USB port */
-        reply_scalar(&a, op, prop, val, 0, now);
-    }
-    assert(a.state == ChargeDone);
-    assert(a.host_role_tried == 0);
-    assert(saw_pps_ptf_0xde == 1);
+    Dsp quiet = {.pdo2 = 0x0002d12cu, .host = 1, .uvdm = 9};
+    sheng_charge_auth_init(&a, 0);
+    sheng_charge_auth_observe(&a, 1, 8, now);
+    run(&a, &quiet, &now);
+    assert(a.state == ChargeDone && quiet.count == 0 && quiet.swaps == 0);
+    assert(a.diagnostic[ChargePdo2] == 0x0002d12c);
 
-    /* 2. PPS APDO PDO2 ((pdo2 >> 30) == 3, e.g. 0xC901903C) with SVID == 0 enters ChargeHostRole on retry 3
-     *    and cleanly aborts to ChargeDiagnostics/ChargeFailed when host_ready == -16 (-EBUSY). */
+    Dsp mac = {.pdo2 = 0, .host = 1, .uvdm = 9};
     sheng_charge_auth_init(&a, &crypto);
-    now = 1000;
     sheng_charge_auth_observe(&a, 1, 6, now);
-    int entered_host_role = 0;
-    for (unsigned step = 0; step < 64; ++step) {
-        if (a.state == ChargeHostRole) {
-            entered_host_role = 1;
-            a.host_ready = -16; /* USB host guard -EBUSY */
-        }
-        uint8_t req[SHENG_CHARGE_REQUEST_BYTES];
-        uint32_t n = sheng_charge_auth_next(&a, now, req);
-        if (!n) {
-            uint32_t w = sheng_charge_auth_wait_ms(&a, now);
-            if (!w) break;
-            now += w;
-            continue;
-        }
-        const uint32_t op = get32(req + 8);
-        const uint32_t prop = get32(req + (n == 24 ? 16 : 12));
-        assert(prop != 0xa5u);
-        uint32_t val = 0;
-        if (prop == 0x03u) val = 1u;
-        else if (prop == 0x19u) val = 0xC901903Cu; /* USB-PD 3.0 PPS APDO */
-        else if (prop == 0x17u) val = 0u;
-        reply_scalar(&a, op, prop, val, 0, now);
-    }
-    assert(entered_host_role == 1);
-    assert(a.state == ChargeFailed && a.result == -16);
+    run(&a, &mac, &now);
+    assert(mac.swaps == 0 && !a.adapter_verified);
 
-    printf("PASS: charge_auth_host (single-cell FG1, PPS-gated HostRole, -EBUSY abort, 0xde PTF)\n");
+    Dsp hub = {.pdo2 = 0x0002d12cu, .host = -16, .uvdm = 9};
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_observe(&a, 1, 6, now);
+    run(&a, &hub, &now);
+    assert(a.state == ChargeFailed && a.result == -16 && !a.adapter_verified);
+    assert(hub.count == 3 && hub.writes[2] == 0x18u && hub.values[2] == 0);
+
+    Dsp adapter = {.pdo2 = 0x0002d12cu, .host = 1, .uvdm = 9};
+    static const uint32_t order[] = {0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x13, 0x12, 0x0c, 0x18};
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_observe(&a, 1, 8, now);
+    run(&a, &adapter, &now);
+    assert(a.state == ChargeDone && a.adapter_verified == 1);
+    assert(adapter.count == sizeof order / sizeof *order);
+    for (unsigned i = 0; i < adapter.count; ++i) assert(adapter.writes[i] == order[i]);
+    assert(adapter.values[6] == 1 && adapter.values[7] == 1 && adapter.values[8] == 0 && adapter.values[9] == 1);
+
+    /* The cable leaves while the session is open: verify_process and pd_verifed are both set back to 0. */
+    Dsp pulled = {.pdo2 = 0x0002d12cu, .host = 1, .uvdm = 9};
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_observe(&a, 1, 8, now);
+    uint8_t req[SHENG_CHARGE_REQUEST_BYTES], rsp[24] = {0};
+    while (!a.session_open) {
+        const uint32_t n = sheng_charge_auth_next(&a, now, req);
+        assert(n == 24);
+        if (a.session_open) break;
+        memcpy(rsp, req, 12); put32(rsp + 12, get32(req + 16));
+        put32(rsp + 16, get32(req + 16) == 0x03u);
+        assert(sheng_charge_auth_receive(&a, rsp, 24, now) == 1);
+    }
+    sheng_charge_auth_observe(&a, 0, 0, now);
+    sheng_charge_auth_timeout(&a, now);
+    run(&a, &pulled, &now);
+    assert(pulled.count == 2 && pulled.writes[0] == 0x0cu && pulled.writes[1] == 0x18u && !pulled.values[0] && !pulled.values[1]);
+
+    printf("PASS: charge_auth_host\n");
     return 0;
 }

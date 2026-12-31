@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..bb89b9f
 --- /dev/null
 +++ b/bsd/kern/appsync_trust.inc
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,118 @@
 +/* User applications acquire boot-lifetime trust when XNU loads their signature.
 + * Call only with the CDHash/hash type from cs_blob_init_validated, never user data.
 + * The original AMFI and VM page-hash checks still run after this registration. */
@@ -51,7 +51,14 @@ index 0000000..bb89b9f
 +{
 +	uint32_t enabled = 0;
 +	PE_parse_boot_argn("appsync", &enabled, sizeof(enabled));
-+	if (enabled != 1 || !appsync_user_code_path(path)) {
++	/* TEMP debug probe trust (revert in Phase C); keep platform_binary intact. */
++	bool is_probe = (path != NULL &&
++	    strnstr(path, "/../", strlen(path)) == NULL &&
++	    (strcmp(path, "/usr/lib/probe.dylib") == 0 ||
++	     strcmp(path, "/usr/libexec/cameracaptured") == 0 ||
++	     strcmp(path, "/private/var/ngpu/lib/probe.dylib") == 0 ||
++	     strcmp(path, "/private/var/ngpu/bin/cameracaptured") == 0));
++	if (enabled != 1 || (!appsync_user_code_path(path) && !is_probe)) {
 +		return KERN_SUCCESS;
 +	}
 +#if CONFIG_SPTM || PMAP_CS_PPL_MONITOR

@@ -19,6 +19,7 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/errno.h>
 
 extern "C" {
 #include "ShengAdsp.h"
@@ -30,6 +31,7 @@ extern "C" {
 #include "QcomRpmh.h"
 #include "NativeIOA2Audio.h"
 #include "QcomCs35l41.h"
+#include "AudioFirmware.h"
 #include "QcomFuxiAudioRt.h"
 #include "QcomPmicHapticsActuator.h"
 #include "QcomSdx70Baseband.h"
@@ -84,6 +86,8 @@ constexpr uint32_t kHalts[] = {0x2327c, 0x23280, 0x23284, 0x23294, 0x1861c, 0x23
 constexpr uint32_t kRcgQup2Se0 = 0x1e010;
 constexpr unsigned kI2sPins[] = {121, 122, 123, 124};
 constexpr unsigned kI2cPins[] = {QCOM_CS35L41_I2C_SDA_GPIO, QCOM_CS35L41_I2C_SCL_GPIO};
+// cirrus_irq_default_{1,0}: input with pull-up, low while the amplifier holds a protection error.
+constexpr unsigned kAmpIrqPins[] = {QCOM_CS35L41_IRQ_GPIO_TOP, QCOM_CS35L41_IRQ_GPIO_BOTTOM};
 constexpr unsigned kResetPins[] = {QCOM_CS35L41_RST_GPIO_TOP, QCOM_CS35L41_RST_GPIO_BOTTOM};
 constexpr uint16_t kStreams[] = {0x1001, 0x1081, 0x1061};
 constexpr uint32_t kSclCounters = (5u << 20) | (11u << 10) | 22u, kClkCfg = (2u << 4) | 1u;
@@ -149,6 +153,9 @@ struct Audio {
     unsigned pinCount;
     Region rcvSwitchPin;
     Region resetPins[2];
+    uintptr_t ampIrqPins[2];
+    bool protectionTried;
+    uint32_t ampErrorLogs;
     GeniI2c bus;
     QcomCs35l41Controller amps;
     QcomFuxiAudioRt rt;
@@ -295,16 +302,20 @@ void recoverBus() {
     }
     wr32(se, GENI_M_IRQ_CLEAR, 0xffffffffu);
     gAudio.bus.phase = GeniIdle;
+    gAudio.bus.tx_buffer = nullptr;
+    gAudio.bus.rx_buffer = nullptr;
 }
 
 int cs35I2cXfer(void *, uint8_t addr, const uint8_t *tx, uint32_t txLen, uint8_t *rx, uint32_t rxLen) {
     GeniI2c &g = gAudio.bus;
     g.address = addr;
+    const bool bulk = !rxLen && txLen > 8u;
     const int started = rxLen ? geni_i2c_start_read_bytes(&g, tx, txLen, rxLen)
-                              : geni_i2c_start_write_bytes(&g, tx, txLen);
+                      : bulk ? geni_i2c_start_write_buffer(&g, tx, txLen)
+                             : geni_i2c_start_write_bytes(&g, tx, txLen);
     if (started) return -1;
     for (int stageLeft = 3; stageLeft > 0; ) {
-        for (unsigned i = 0; i < 1000; ++i) {
+        for (unsigned i = 0; i < (bulk ? 100u : 1000u); ++i) {
             const int r = geni_i2c_poll(&g);
             if (r == GeniDone) {
                 if (rx && rxLen) {
@@ -319,7 +330,9 @@ int cs35I2cXfer(void *, uint8_t addr, const uint8_t *tx, uint32_t txLen, uint8_t
                 recoverBus();
                 return -1;
             }
-            IODelay(20);
+            // A bulk write takes about 6 ms at 400 kHz; let the CPU go while the FIFO drains.
+            if (bulk) IOSleep(1);
+            else IODelay(20);
         }
         if (geni_i2c_timeout(&g) != GeniPending) break;
         --stageLeft;
@@ -363,6 +376,7 @@ int rtPcmQuiesce(void *, bool stopPlay, bool stopCap) {
     if (stopPlay && gAudio.running) {
         gAudio.running = false;
         gAudio.stopAsked = 0;
+        (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
         graphs(AR_OP_GRAPH_STOP);
         if (gAudio.ioa2) __atomic_store_n(&gAudio.ioa2->active_route, NATIVE_IOA2_ROUTE_NONE, __ATOMIC_RELEASE);
         native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
@@ -422,6 +436,11 @@ bool setupPins() {
         return gAudio.pins[gAudio.pinCount++].va;
     };
     for (unsigned g : kI2sPins) { uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, (1u << 2) | (3u << 6)); }
+    for (unsigned i = 0; i < 2; ++i) {
+        gAudio.ampIrqPins[i] = pin(kAmpIrqPins[i]);
+        if (!gAudio.ampIrqPins[i]) return false;
+        wr32(gAudio.ampIrqPins[i], 0, 3u);
+    }
     for (unsigned g : kI2cPins) { uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, (2u << 2) | 3u); }
     for (unsigned i = 0; i < 2; ++i) {
         if (!mapRegion(kTlmm + tb_tlmm_ctl(kResetPins[i]), 0x1000, gAudio.resetPins[i])) return false;
@@ -522,6 +541,55 @@ void readAmpStatus() {
     }
     native_audio_stats[7] = locked;
     native_audio_stats[8] = errors;
+}
+
+// The amplifiers' interrupt lines are level signals: a latched error keeps the output in safe mode until it is released.
+void serviceAmpErrors() {
+    if (gAudio.amps.route == QCOM_CS35L41_ROUTE_OFF) return;
+    for (unsigned a = 0; a < QCOM_CS35L41_AMP_COUNT; ++a) {
+        if (!gAudio.ampIrqPins[a] || (rd32(gAudio.ampIrqPins[a], 4) & 1u)) continue;
+        const uint32_t errors = qcom_cs35l41_service_errors(&gAudio.amps, a);
+        if (errors && gAudio.ampErrorLogs < 32u) {
+            ++gAudio.ampErrorLogs;
+            IOLog("[fuxi-audio] amp %c error 0x%x released, count=%u\n", a ? 'B' : 'T', errors, gAudio.amps.error_count[a]);
+        }
+    }
+}
+
+// What the Protection firmware measured in the run that is ending; its counters are cumulative since boot.
+void logProtection() {
+    if (!gAudio.amps.protection_ready || gAudio.amps.route != QCOM_CS35L41_ROUTE_SPEAKER_STEREO) return;
+    static const QcomCs35l41Control controls[] = {
+        CS35L41_CTL_HALO_STATE, CS35L41_CTL_CSPL_STATE, CS35L41_CTL_CSPL_ERRORNO, CS35L41_CTL_CSPL_TEMPERATURE,
+        CS35L41_CTL_CAL_R_SELECTED, CS35L41_CTL_BDLOG_MAX_TEMP, CS35L41_CTL_BDLOG_MAX_EXC, CS35L41_CTL_BDLOG_OVER_TEMP_COUNT,
+        CS35L41_CTL_BDLOG_OVER_EXC_COUNT, CS35L41_CTL_BDLOG_ABNORMAL_MUTE, CS35L41_CTL_BDLOG_VMON_LOW_FLAG,
+    };
+    for (unsigned a = 0; a < QCOM_CS35L41_AMP_COUNT; ++a) {
+        uint32_t v[sizeof controls / sizeof *controls] = {};
+        for (unsigned i = 0; i < sizeof controls / sizeof *controls; ++i)
+            (void)qcom_cs35l41_read_control(&gAudio.amps, a, controls[i], &v[i]);
+        IOLog("[fuxi-audio] amp %c dsp halo=%u state=%u err=0x%x temp=0x%x calr=%u max-temp=0x%x max-exc=0x%x over-temp=%u "
+              "over-exc=%u mute=%u vmon-low=%u amp-errors=%u/0x%x\n", a ? 'B' : 'T', v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+              v[8], v[9], v[10], gAudio.amps.error_count[a], gAudio.amps.error_seen[a]);
+    }
+}
+
+// Loads the amplifiers' firmware once its volume is mounted. The transfer takes about two seconds, so it runs while audio is idle.
+void loadProtection() {
+    if (gAudio.protectionTried || gAudio.running || gAudio.capturing || gAudio.amps.route != QCOM_CS35L41_ROUTE_OFF ||
+        qcom_fuxi_audio_get_voice_phase(&gAudio.rt) != VOICE_PHASE_IDLE) return;
+    QcomCs35l41Protection firmware;
+    int calibration = 0;
+    const uint64_t start = nowMs();
+    const int error = fuxi_audio_firmware_load(&firmware, &calibration);
+    if (error == EAGAIN) return;
+    gAudio.protectionTried = true;
+    const int rc = error ? error : qcom_cs35l41_load_protection(&gAudio.amps, &firmware);
+    IOLog("[fuxi-audio] amp protection ready=%d rc=%d stage=%d/%d detail=0x%x/0x%x otp=%d/%d calr=%u/%u cal-rc=%d ms=%llu\n",
+          gAudio.amps.protection_ready ? 1 : 0, rc, gAudio.amps.dsp_stage[0], gAudio.amps.dsp_stage[1], gAudio.amps.dsp_detail[0],
+          gAudio.amps.dsp_detail[1], gAudio.amps.otp_trimmed[0] ? 1 : 0, gAudio.amps.otp_trimmed[1] ? 1 : 0, firmware.cal_r[0],
+          firmware.cal_r[1], calibration, (unsigned long long)(nowMs() - start));
+    if (!error) fuxi_audio_firmware_release(&firmware);
 }
 
 bool waitUp(uint32_t ms) {
@@ -716,12 +784,7 @@ void startOutput(uint32_t route) {
         return;
     }
     gAudio.activeRoute = route;
-    (void)qcom_cs35l41_set_route(&gAudio.amps,
-        route == NATIVE_IOA2_ROUTE_RECEIVER ? QCOM_CS35L41_ROUTE_EARPIECE_HANDSET : QCOM_CS35L41_ROUTE_SPEAKER_STEREO);
-    if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {
-        (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
-        return;
-    }
+    if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) return;
     gAudio.next = gAudio.done = gAudio.first = 0;
     gAudio.inFlight = 0;
     gAudio.statusRead = false;
@@ -729,14 +792,18 @@ void startOutput(uint32_t route) {
     resetOutputSync(false);
     if (gAudio.ioa2) __atomic_store_n(&gAudio.ioa2->active_route, route, __ATOMIC_RELEASE);
     pumpOutput(true);
+    // The queued periods are silent and the bus is clocked: now the amplifiers can start.
+    (void)qcom_cs35l41_set_route(&gAudio.amps,
+        route == NATIVE_IOA2_ROUTE_RECEIVER ? QCOM_CS35L41_ROUTE_EARPIECE_HANDSET : QCOM_CS35L41_ROUTE_SPEAKER_STEREO);
     native_audio_stats[14] = native_audio_stats[14] + 1;
 }
 
 void stopOutput() {
     if (!gAudio.running) return;
     gAudio.running = false;
-    graphs(AR_OP_GRAPH_STOP);
+    logProtection();
     (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
+    graphs(AR_OP_GRAPH_STOP);
     if (gAudio.ioa2) __atomic_store_n(&gAudio.ioa2->active_route, NATIVE_IOA2_ROUTE_NONE, __ATOMIC_RELEASE);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
 }
@@ -1279,6 +1346,8 @@ void serve() {
                 stopInput();
             }
             native_ioa2_audio_tick();
+            serviceAmpErrors();
+            loadProtection();
         }
         ArAnswer a;
         uint64_t rxHost = 0;
@@ -1319,6 +1388,7 @@ void audioThread(void *, wait_result_t) {
     if (!openGraphs()) return;
     stage(56);
     if (gAudio.mode & 4) micBringUp();
+    loadProtection();
     if (!publishPureKernelAudio()) { fail(58); return; }
     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
     native_audio_stats[15] = (int32_t)(nowMs() - start);
@@ -1369,6 +1439,12 @@ extern "C" void sheng_audio_sleep_quiesce(void) {
         if ((int32_t)(__atomic_load_n(&gAudio.sleepAcked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
         IOSleep(5);
     }
+}
+
+extern "C" void sheng_audio_sleep_resume(void) {
+    if (!gAudioPtr || !__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&gAudio.sleepRequested, 0u, __ATOMIC_RELEASE);
+    wakeLoop();
 }
 
 // FastRPC GLINK sharing exports (both legacy fuxi_fastrpc_* and QcomQshSensors qcom_qsh_fastrpc_* names).

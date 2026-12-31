@@ -57,8 +57,12 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // which always wins so any switch can be overridden at boot). Keeps board.toml kernel_args well
 // below the 1000-byte bootloader limit while matching full SM8550/sheng performance & reliability.
 // Switches that UniXNU-sheng enables only on macOS (platform-sleep, thermal-level, board-clock)
-// stay gated to XNU_TARGET_OS_OSX; armcpu-edge=1 and armcpu-psci-idle=2 are enabled on iOS 27
-// independently of platform-sleep to restore E/P cluster scheduling, goldShed, and core power-down.
+// stay gated to XNU_TARGET_OS_OSX; armcpu-edge=1 and armcpu-psci-idle=5 (the stock kernel's idle selection,
+// ArmCpuPsciIdle.h) are enabled on iOS 27 independently of platform-sleep to restore E/P cluster scheduling and
+// core power-down.
+// disable-jobs: siriactionsd starts the Shortcuts index (BackgroundShortcutRunner), about 4 cores for 9 minutes after a boot;
+// modelcatalogd serves Apple Intelligence models; mediaanalysisd and photoanalysisd analyse the photo library while it charges,
+// about 2.5 cores. enable-jobs= brings any of them back.
 // NOTE: vmm-hide is intentionally NOT set here because fuxi-vmm-present-proc-filter.patch defines
 // the complete 47-process iOS 27 native_vmm_hide_default[] (including Weather/WeatherWidget,
 // corebrightnessd, ControlCenter, wifip2pd, sharingd, rapportd, backboardd, CommCenter*, AppStore,
@@ -68,14 +72,15 @@ char PE_builtin_boot_args[] =
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 "
     "timebase-user=1 cs-lazy=1 boot-payload-release=1 "
     "thermal=1 thermal-ms=100 cpufreq-boost=1 gpu-pool=0 "
-    "gpu-dcvs-boost-ms=100 gpu-dcvs-hid-boost=1 "
     "vsync-fixed=1 kernel_stack_pages=2 acm_fastsim=1 "
-    "wifi-aspm=1 native-ufs-ah8=15 armcpu-psci-idle=2 armcpu-edge=1 "
+    "wifi-aspm=1 native-ufs-ah8=15 armcpu-psci-idle=5 armcpu-edge=1 armcpu-spi-mask=7 "
     "exec-env=iconservicesagent:CI_ENABLE_MPS=0 ci-mps=0 "
     "gpu-owned-coherent=1 disable-watchdogd=1 offline-legacy-cpu-present=1 sheng-video=1 "
     "lite=0 no-lc=1 jetsam-min-mb=256 "
     "ios-auth-compat=1 ios-store-compat=1 unixnu-fp-pager=1 thid_should_crash=0 "
-    "disable-jobs=com.apple.ReportMemoryException"
+    "m2m=1 m2m-vt=1 cam-jpeg=1 mi-pps=1 "
+    "disable-jobs=com.apple.ReportMemoryException,com.apple.siriactionsd,com.apple.modelcatalogd,"
+    "com.apple.mediaanalysisd,com.apple.photoanalysisd"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     " gop-timed-present=1 platform-sleep=1 thermal-level=1 board-clock=7"
 #endif

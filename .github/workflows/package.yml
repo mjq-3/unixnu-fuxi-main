@@ -20,11 +20,11 @@ on:
       unixnu_ref:
         description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
         type: string
-        default: ""
+        default: "night/integration"
       nativemetal_ref:
         description: "UniXNU/NativeMetal ref (empty: match this branch if it exists on UniXNU/NativeMetal, else main)"
         type: string
-        default: ""
+        default: "night/integration"
       init_data:
         description: "Create a NEW installation Data seed if no saved seed exists"
         type: boolean
@@ -183,7 +183,7 @@ jobs:
               break
             fi
           done
-          [ -f "$CACHE_ROOT/firmware/fuxi/a740_zap.mbn" ] && [ -f "$CACHE_ROOT/firmware/fuxi/CAMERA_ICP.mbn" ] && echo "has_firmware=true" >> "$GITHUB_OUTPUT" || echo "has_firmware=false" >> "$GITHUB_OUTPUT"
+          [ -f "$CACHE_ROOT/firmware/fuxi/a740_zap.mbn" ] && [ -f "$CACHE_ROOT/firmware/fuxi/CAMERA_ICP.mbn" ] && [ -f "$CACHE_ROOT/firmware/fuxi/cs35l41/cs35l41-dsp1-spk-prot.wmfw" ] && echo "has_firmware=true" >> "$GITHUB_OUTPUT" || echo "has_firmware=false" >> "$GITHUB_OUTPUT"
           [ -f "$CACHE_ROOT/out/${WORK_DIR#UniXNU/out/}/runtime/data.dbr" ] && echo "has_data_seed=true" >> "$GITHUB_OUTPUT" || echo "has_data_seed=false" >> "$GITHUB_OUTPUT"
 
       - name: tools
@@ -448,6 +448,28 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
+      # Members of the staff group copy the image from here over SSH while the run still uploads it. The directory name is
+      # the run ID; the file appears under its name once it is complete. The four newest runs stay.
+      - name: boot image for direct copies (self-hosted)
+        if: runner.environment == 'self-hosted'
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          images=/Users/Shared/unixnu-images
+          mkdir -p "$images/$GITHUB_RUN_ID"
+          chgrp staff "$images" "$images/$GITHUB_RUN_ID"
+          chmod 750 "$images" "$images/$GITHUB_RUN_ID"
+          for f in "$WORK_DIR"/boot/boot*.img; do
+            t="$images/$GITHUB_RUN_ID/.$(basename "$f")"
+            cp "$f" "$t"
+            chgrp staff "$t"
+            chmod 640 "$t"
+            mv "$t" "$images/$GITHUB_RUN_ID/$(basename "$f")"
+          done
+          ls -1 "$images" | grep -E '^[0-9]+$' | sort -rn | tail -n +5 | while read -r old; do
+            rm -rf "${images:?}/${old:?}"
+          done
+
       - name: build sparse userdata root image
         if: inputs.root_image
         working-directory: device
@@ -467,7 +489,7 @@ jobs:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
           {
-            [ -f "device/.cache/firmware/fuxi/a740_zap.mbn" ] && [ -f "device/.cache/firmware/fuxi/CAMERA_ICP.mbn" ] && echo "firmware=true" || echo "firmware=false"
+            [ -f "device/.cache/firmware/fuxi/a740_zap.mbn" ] && [ -f "device/.cache/firmware/fuxi/CAMERA_ICP.mbn" ] && [ -f "device/.cache/firmware/fuxi/cs35l41/cs35l41-dsp1-spk-prot.wmfw" ] && echo "firmware=true" || echo "firmware=false"
             [ -f "UniXNU/.cache/apple-auth-deps/libmbedcrypto.a" ] && [ -f "UniXNU/.cache/apple-auth-deps/unicorn-ios/libunicorn_all.a" ] && [ -f "UniXNU/.cache/apple-auth-deps/fp-engines/libstoreapi.so" ] && echo "apple_auth=true" || echo "apple_auth=false"
             [ -f "$WORK_DIR/tree/build/mesa-tu-ios27/build.ninja" ] && [ -f "$WORK_DIR/tree/build/mesa-tu-ios27.cross" ] && echo "runtime_deps=true" || echo "runtime_deps=false"
             [ -f "$WORK_DIR/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json" ] && echo "xnu=true" || echo "xnu=false"
