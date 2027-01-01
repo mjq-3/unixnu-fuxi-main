@@ -42,10 +42,12 @@ workflows:
           PY
           python3 device/ci-patch-shengu-vermeer.py
           for i in 1 2 3; do
-            git clone --depth 1 https://github.com/UniXNU/UniXNU.git UniXNU && break || sleep 5
+            git clone --depth 1 -b night/integration https://github.com/UniXNU/UniXNU.git UniXNU && break || sleep 5
           done
           git -C UniXNU submodule update --init --recursive
-          git clone --depth 1 https://github.com/UniXNU/NativeMetal.git NativeMetal
+          for i in 1 2 3; do
+            git clone --depth 1 -b night/integration https://github.com/UniXNU/NativeMetal.git NativeMetal && break || sleep 5
+          done
           git clone https://github.com/UniXNU/uefi-fuxi.git uefi-fuxi
           git -C uefi-fuxi checkout -f 979056a2c273549ba3bb467cf479e942b99b6055
 
