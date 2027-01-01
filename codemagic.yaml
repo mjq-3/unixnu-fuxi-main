@@ -114,8 +114,13 @@ workflows:
           args=(--os "$OS_PROFILE" --page-size 16k --ram "$RAM_TARGET" --unixnu ../UniXNU --uefi ../uefi-fuxi --init-data)
           scripts/package.sh "${args[@]}"
 
-          echo "==> building sparse userdata root image"
-          python3 ../UniXNU/unixnu build userdata -D "$(pwd)" --os "$OS_PROFILE"
+          echo "==> building verified .vroot policy tables"
+          python3 scripts/prepare-fuxi-root-policies.py --os "$OS_PROFILE" --build-tables
+
+          echo "==> building sparse userdata root image (v2 manifest with .vroot objects)"
+          python3 ../UniXNU/unixnu build userdata -D "$(pwd)" --os "$OS_PROFILE" \
+            --object "OS.vroot=$WS/$WORK_DIR/fuxi-root/OS.vroot" \
+            --object "SystemOS.vroot=$WS/$WORK_DIR/fuxi-root/SystemOS.vroot"
           ROOT_RAW="../$WORK_DIR/userdata/userdata-root.img"
           [ -f "$ROOT_RAW" ] || ROOT_RAW=$(find "../$WORK_DIR/userdata" -maxdepth 2 -name '*.img' | head -n 1)
           [ -n "$ROOT_RAW" ] && [ -f "$ROOT_RAW" ]
